@@ -50,6 +50,7 @@ def search_via_jobspy(
     timelimit_label: str = "tout",
     experience_label: str = "tout",
     results_wanted: int = 15,
+    fetch_description: bool = False,
 ) -> list[dict]:
     location = JOBSPY_LOCATION_MAP.get(region_label.lower(), region_label)
     hours_old = TIMELIMIT_TO_HOURS.get(timelimit_label.lower())
@@ -64,6 +65,11 @@ def search_via_jobspy(
         kwargs["hours_old"] = hours_old
     if site == "indeed":
         kwargs["country_indeed"] = location
+
+    # LinkedIn ne renvoie pas la description par défaut : il faut une requête
+    # de plus par offre. Activé pour les alertes, qui notent la description.
+    if fetch_description and site == "linkedin":
+        kwargs["linkedin_fetch_description"] = True
 
     experience_value = EXPERIENCE_LEVEL_MAP.get(experience_label.lower())
     if experience_value and site == "linkedin":
@@ -102,8 +108,6 @@ def search_via_jobspy(
             match = EMAIL_REGEX.search(emails)
             emails = match.group(0) if match else ""
 
-        description_short = description[:600] if description else ""
-
         offers.append({
             "title": clean(row.get("title")),
             "company": clean(row.get("company")),
@@ -113,7 +117,7 @@ def search_via_jobspy(
             "application_method": "email" if emails else "lien",
             "url": clean(row.get("job_url")),
             "date_hint": clean(row.get("date_posted")),
-            "description": description_short,
+            "description": description,
         })
 
     return offers

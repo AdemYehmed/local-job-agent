@@ -326,11 +326,21 @@ async def test_telegram():
 
     try:
 
-        await send_telegram_message(
+        sent = await send_telegram_message(
             "🧪 <b>Test Job Alert</b>\n\n"
             "✅ Telegram fonctionne correctement.\n"
             "🤖 Message envoyé depuis Render."
         )
+
+        if not sent:
+
+            return {
+                "success": False,
+                "error": (
+                    "Telegram message not sent "
+                    "(see server logs)"
+                ),
+            }
 
         return {
             "success": True,

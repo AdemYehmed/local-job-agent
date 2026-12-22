@@ -25,6 +25,12 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 # Minimum CV score required
 CV_SCORE_THRESHOLD = 1.0
 
+# Telegram refuses messages longer than 4096 characters
+TELEGRAM_MAX_LENGTH = 4096
+
+# Telegram allows about one message per second per chat
+TELEGRAM_DELAY_SECONDS = 1
+
 
 # ============================================================
 # DATABASE
@@ -105,6 +111,30 @@ async def send_telegram_message(message: str):
                 json=payload
             )
 
+            # Too many messages: wait as long as Telegram asks,
+            # then retry once.
+            if response.status_code == 429:
+
+                retry_after = (
+                    response.json()
+                    .get("parameters", {})
+                    .get("retry_after", 5)
+                )
+
+                print(
+                    "Telegram rate limit: retry in "
+                    f"{retry_after}s"
+                )
+
+                await asyncio.sleep(
+                    min(retry_after, 60)
+                )
+
+                response = await client.post(
+                    telegram_url,
+                    json=payload
+                )
+
         if response.status_code == 200:
 
             data = response.json()
@@ -149,12 +179,23 @@ async def send_telegram_message(message: str):
 # TELEGRAM MESSAGE
 # ============================================================
 
-def build_telegram_message(
+def telegram_length(text):
+    """
+    Length as Telegram counts it (UTF-16 units: an emoji is 2).
+    """
+
+    return len(text.encode("utf-16-le")) // 2
+
+
+def build_telegram_messages(
     keywords,
     new_jobs
 ):
     """
-    Build Telegram message for new jobs.
+    Build the Telegram messages for new jobs, split so that
+    each one fits in TELEGRAM_MAX_LENGTH.
+
+    Returns a list of (message, jobs in this message).
     """
 
     lines = []
@@ -167,7 +208,7 @@ def build_telegram_message(
 
     lines.append(
         "🔎 <b>Search:</b> "
-        f"{html.escape(str(keywords))}"
+        f"{html.escape(str(keywords)[:200])}"
     )
 
     lines.append(
@@ -177,30 +218,39 @@ def build_telegram_message(
 
     lines.append("")
 
+    header = "\n".join(lines) + "\n"
+
+    messages = []
+
+    text = header
+    batch = []
+
     for index, job in enumerate(
         new_jobs,
         start=1
     ):
 
+        lines = []
+
         title = html.escape(
             str(
                 job.get("title")
                 or "Unknown title"
-            )
+            )[:200]
         )
 
         company = html.escape(
             str(
                 job.get("company")
                 or "Unknown company"
-            )
+            )[:200]
         )
 
         location = html.escape(
             str(
                 job.get("location")
                 or "Unknown location"
-            )
+            )[:200]
         )
 
         source = html.escape(
@@ -318,7 +368,31 @@ def build_telegram_message(
 
         lines.append("")
 
-    return "\n".join(lines)
+        entry = "\n".join(lines) + "\n"
+
+        # Message full: start a new one
+        if batch and (
+            telegram_length(text + entry)
+            > TELEGRAM_MAX_LENGTH
+        ):
+
+            messages.append(
+                (text, batch)
+            )
+
+            text = header
+            batch = []
+
+        text += entry
+        batch.append(job)
+
+    if batch:
+
+        messages.append(
+            (text, batch)
+        )
+
+    return messages
 
 
 # ============================================================
@@ -605,6 +679,48 @@ def update_alert_status(
 
 
 # ============================================================
+# KNOWN JOBS
+# ============================================================
+
+def get_known_urls(jobs):
+    """
+    Return the URLs of these jobs that are already in the database.
+    """
+
+    urls = [
+        str(job.get("url") or "").strip()
+        for job in jobs
+    ]
+
+    if not urls:
+        return set()
+
+    conn = get_db_connection()
+
+    try:
+
+        with conn.cursor() as cur:
+
+            cur.execute(
+                """
+                SELECT url
+                FROM jobs
+                WHERE url = ANY(%s)
+                """,
+                (urls,)
+            )
+
+            return {
+                row[0]
+                for row in cur.fetchall()
+            }
+
+    finally:
+
+        conn.close()
+
+
+# ============================================================
 # SAVE JOBS
 # ============================================================
 
@@ -657,10 +773,12 @@ def save_new_jobs(jobs):
                     ""
                 )
 
-                description = job.get(
-                    "description",
-                    ""
-                )
+                # Le score utilise la description complète ;
+                # la base ne garde qu'un extrait.
+                description = (
+                    job.get("description")
+                    or ""
+                )[:600]
 
                 source = job.get(
                     "source",
@@ -841,11 +959,11 @@ async def _run_one_check(
           ↓
         score >= 4
           ↓
-        Supabase
-          ↓
         NEW URL?
           ↓
         Telegram
+          ↓
+        Supabase (only jobs really sent)
     """
 
     keywords = str(
@@ -959,13 +1077,17 @@ async def _run_one_check(
 
                 # IMPORTANT:
                 # Keep the OLD interface.
-                offers = search_via_jobspy(
+                # Dans un thread : récupérer les descriptions est long
+                # et bloquerait sinon toute l'API.
+                offers = await asyncio.to_thread(
+                    search_via_jobspy,
                     kw,
                     source,
                     country,
                     timelimit,
                     experience,
-                    50
+                    50,
+                    fetch_description=True,
                 )
 
                 if not offers:
@@ -982,6 +1104,16 @@ async def _run_one_check(
                     f"{len(offers)} jobs "
                     f"returned from {source} "
                     f"for '{kw}'"
+                )
+
+                with_description = sum(
+                    1 for job in offers
+                    if job.get("description")
+                )
+
+                print(
+                    f"{with_description}/{len(offers)} "
+                    "jobs have a description"
                 )
 
                 for job in offers:
@@ -1132,32 +1264,44 @@ async def _run_one_check(
     )
 
     # ========================================================
-    # SAVE TO DATABASE
+    # NEW OR ALREADY KNOWN?
     # ========================================================
 
     try:
 
-        new_jobs = save_new_jobs(
+        known_urls = get_known_urls(
             filtered_jobs
         )
+
+        new_jobs = [
+            job for job in filtered_jobs
+            if str(job["url"]).strip()
+            not in known_urls
+        ]
+
+        # Known jobs: only refresh last_seen_at and score
+        save_new_jobs([
+            job for job in filtered_jobs
+            if str(job["url"]).strip()
+            in known_urls
+        ])
 
     except Exception as e:
 
         print(
-            f"❌ Database save error: "
+            f"❌ Database error: "
             f"{e}"
         )
 
         return
 
-    print(
-        "New jobs inserted into DB: "
-        f"{len(new_jobs)}"
-    )
+    # ========================================================
+    # TELEGRAM, THEN DATABASE
+    # ========================================================
+    # A job is saved only once its message is sent. If sending
+    # fails, it is still "new" at the next check and is retried.
 
-    # ========================================================
-    # TELEGRAM
-    # ========================================================
+    sent_count = 0
 
     if new_jobs:
 
@@ -1166,32 +1310,50 @@ async def _run_one_check(
             "NEW jobs found!"
         )
 
-        message = (
-            build_telegram_message(
-                keywords,
-                new_jobs
-            )
+        messages = build_telegram_messages(
+            keywords,
+            new_jobs
         )
 
-        telegram_ok = (
-            await send_telegram_message(
+        for number, (message, batch) in enumerate(
+            messages
+        ):
+
+            if number > 0:
+
+                await asyncio.sleep(
+                    TELEGRAM_DELAY_SECONDS
+                )
+
+            if not await send_telegram_message(
                 message
-            )
+            ):
+
+                print(
+                    f"❌ {len(batch)} jobs not sent: "
+                    "retry at the next check."
+                )
+
+                continue
+
+            sent_count += len(batch)
+
+            try:
+
+                save_new_jobs(batch)
+
+            except Exception as e:
+
+                print(
+                    "❌ Database save error "
+                    "(these jobs will be sent again): "
+                    f"{e}"
+                )
+
+        print(
+            f"✅ {sent_count}/{len(new_jobs)} "
+            "new jobs sent to Telegram."
         )
-
-        if telegram_ok:
-
-            print(
-                "✅ New jobs sent "
-                "to Telegram."
-            )
-
-        else:
-
-            print(
-                "❌ Failed to send "
-                "new jobs to Telegram."
-            )
 
     else:
 
@@ -1207,7 +1369,7 @@ async def _run_one_check(
     try:
 
         update_alert_status(
-            len(new_jobs)
+            sent_count
         )
 
     except Exception as e:

@@ -237,6 +237,32 @@ def normalize_text(text):
 
 
 # ============================================================
+# AMBIGUOUS WORDS
+# ============================================================
+
+def remove_ambiguous_words(text):
+    """
+    Remove words that look like keywords but are not:
+      "you can work"  -> verb, not the CAN bus ("CAN", "can bus" are kept)
+      "c'est", "c.-à-d." -> not the C language
+
+    Must run BEFORE normalize_text, which loses case and apostrophes.
+    """
+
+    text = re.sub(
+        r"\b[Cc]an\b(?![ -]?(?:bus|tp|fd)\b)",
+        " ",
+        text,
+    )
+
+    return re.sub(
+        r"\b[Cc](?:['\u2019]|\.\s?-?\s?[àa]\b)",
+        " ",
+        text,
+    )
+
+
+# ============================================================
 # ALIASES
 # ============================================================
 
@@ -348,7 +374,7 @@ def keyword_present(text, keyword):
     if keyword == "c++":
         return bool(
             re.search(
-                r"\bc\+\+\b",
+                r"(?<![a-z0-9])c\+\+",
                 text
             )
         )
@@ -357,7 +383,7 @@ def keyword_present(text, keyword):
     if keyword == "c":
         return bool(
             re.search(
-                r"(?<![a-z])c(?![a-z])",
+                r"(?<![a-z0-9])c(?![a-z0-9+#])",
                 text
             )
         )
@@ -409,12 +435,12 @@ def alias_present(text, canonical_keyword):
 
 def calculate_cv_match(job):
 
-    title = str(
-        job.get("title") or ""
+    title = remove_ambiguous_words(
+        str(job.get("title") or "")
     )
 
-    description = str(
-        job.get("description") or ""
+    description = remove_ambiguous_words(
+        str(job.get("description") or "")
     )
 
     # IMPORTANT:
@@ -473,12 +499,9 @@ def calculate_cv_match(job):
         # TITLE BONUS
         # ----------------------------------------------------
 
-        if (
-            canonical in normalized_title
-            or alias_present(
-                normalized_title,
-                canonical
-            )
+        if alias_present(
+            normalized_title,
+            canonical
         ):
 
             raw_score += weight * 0.75
